@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
 """
+see https://github.com/gschnellOnera/pyOxygenSCPI
 Created on Sun Jul 30 17:53:14 2017
 
 @author: Michael Oberhofer
 """
 
+import re
 import socket
 import logging
 import datetime as dt
+import xml.etree.ElementTree as ET
 from enum import Enum
 from struct import unpack
 from time import sleep
@@ -83,11 +86,15 @@ class OxygenSCPI:
                 log.error(template.format(self._ip_addr, self._tcp_port, msg))
                 return False
         self._sock = sock
+        return False            
 
     def disconnect(self):
         """
         Disconnect from Oxygen
         """
+        if self._sock is None:
+            log.warning("Already disconnected")
+            return
         try:
             self._sock.shutdown(socket.SHUT_RDWR)
             self._sock.close()
@@ -97,6 +104,12 @@ class OxygenSCPI:
             log.error("Error Shutting Down: %s", msg)
         self._sock = None
 
+    def Close(self):
+        self.disconnect()
+    
+    def Flush(self):
+        pass
+    
     def _sendRaw(self, cmd: str) -> bool:
         cmd += '\n'
         if self._sock is None:
@@ -898,7 +911,15 @@ class OxygenSCPI:
         """
         if isinstance(channel_id, int):
             channel_id = str(channel_id)
-        self._sendRaw(f':CHANNEL:PROP "{channel_id:s}","{property_name:s}","{val:s}"')
+        self._sendRaw(f':CHANNEL:PROP "{channel_id:s}","{property_name:s}", "{val:s}"')
+    
+    def setChannelPropValueForDigitalOutputs(self, channel_id:Union[str, int], property_name:str, val:str):
+        """
+        Romain : en attente de correction du bug de la fct setChannelPropValue
+        """
+        if isinstance(channel_id, int):
+            channel_id = str(channel_id)
+        self._sendRaw(f':CHANNEL:PROP "{channel_id:s}","{property_name:s}", {val:s}')
 
     def getChannelPropConstraint(self, channel_id:Union[str, int], property_name:str):
         """
@@ -1108,6 +1129,13 @@ class OxygenChannelProperties:
         if ret == "OFF":
             return False
         return True
+    
+    def getChannelTypeEntree(self, ch_id):
+        try :
+            ret = self.oxygen.getChannelPropValue(ch_id, "InputType").split(',')[1].strip(')"')
+        except:
+            ret = None
+        return ret
 
     def getChannelRange(self, ch_id):
         try:
@@ -1121,6 +1149,39 @@ class OxygenChannelProperties:
             return self.oxygen.getChannelPropValue(ch_id, 'Mode').split(',')[1].strip(')"')
         except:
             return ""
+    
+    def getExcitationMode(self, ch_id):
+        try :
+            return self.oxygen.getChannelPropValue(ch_id, 'ExcitationMode').split(',')[1].strip(')"')
+        except:
+            return ""
+        
+    def getExcitation(self, ch_id):
+        try :
+            ret = float(self.oxygen.getChannelPropValue(ch_id, 'Excitation').split(',')[1].strip(')"'))
+        except :
+            ret = None
+        return ret
+    
+    def getUnit(self, ch_id):
+        try :
+            ret = self.oxygen.getChannelPropValue(ch_id, 'Unit').split(',')[1].strip(')"')
+        except :
+            ret = None
+        return ret
+    
+    def getSensorDelay(self, ch_id):
+        try :
+            ret = float(self.oxygen.getChannelPropValue(ch_id, 'SensorDelay').split(',')[1])
+        except :
+            ret = None
+        return ret
+    
+    def setExcitationMode(self, ch_id, excitation_mode):
+        self.oxygen.setChannelPropValue(ch_id, 'ExcitationMode', excitation_mode)
+        
+    def setExcitation(self, ch_id, excitation_val):
+        self.oxygen.setChannelPropValue(ch_id, 'Excitation', excitation_val)
 
     def setTrionInputMode(self, ch_id, input_mode):
         self.oxygen.setChannelPropValue(ch_id, 'Mode', input_mode)
@@ -1134,7 +1195,6 @@ class OxygenChannelProperties:
     def getTrionLpFilterDelay(self, ch_id):
         try:
             ret = self.oxygen.getChannelPropValue(ch_id, 'LP_Filter_Delay')
-            print(ret)
             ret = float(ret.split(',')[1].strip(')"'))/1e9 # Return in s instead of ns
         except:
             ret = 0.0
@@ -1162,3 +1222,109 @@ class OxygenChannelProperties:
 
     def setTrionOutputFgenWaveform(self, ch_id, waveform: Waveform):
         self.oxygen.setChannelPropValue(ch_id, "TRION/WaveForm", waveform.value)
+
+    def readRangeIds(self, ch_id: str):
+        sTypeChannel = self.oxygen.ChannelProperties.getChannelType(ch_id)
+        if sTypeChannel != "Analog":
+            return None
+        board_id = self.oxygen.ChannelProperties.getTrionBoardId(ch_id)
+        ret = self.oxygen._askRaw(f':TRION:XML? "BoardID{board_id:02d}/BaseEEPROM/CalMethod/AI_ADC","Range"')
+        if ret:
+            range_xml = ret.decode().replace('""',"'").replace('"','')
+            # Parsing XML avec ElementTree
+            root = ET.fromstring(range_xml)
+            # Création du dict (ignore l’attribut Default)
+            range_dict = {}
+            for child in root:
+                range_dict[child.tag] = float(child.text)
+            return range_dict
+        else:
+            return None
+        return range_dict
+
+    def CreateRangeIdByXML(self, xmlRange_id, rangeChannel):
+        for range_id_str, range_val in xmlRange_id.items():
+            if range_val == rangeChannel: 
+                sRange_id = range_id_str
+            else: sRange_id = range_id_str
+        return sRange_id
+  
+    def GetChannelGain(self, ch_id: str):
+        board_id = self.oxygen.ChannelProperties.getTrionBoardId(ch_id)
+        ch_idx = self.oxygen.ChannelProperties.getTrionChannelIndex(ch_id)
+        xmlRange_id = self.oxygen.ChannelProperties.readRangeIds(ch_id)
+        rangeChannel = self.oxygen.ChannelProperties.getChannelRange(ch_id)
+        range_id = self.CreateRangeIdByXML(xmlRange_id, rangeChannel)
+        ret = self.oxygen._askRaw(f':TRION:XML? "BoardID{board_id:02d}/BaseEEPROMSelfCal","SelfCal/AI{ch_idx:d}/ADC/Range/{range_id:s}/Gain"')
+        if ret:
+            gain = ret.decode().replace('"','')
+            return float(gain)
+        else:
+            return None
+    
+    def GetChannelOffset(self, ch_id: str):
+        board_id = self.oxygen.ChannelProperties.getTrionBoardId(ch_id)
+        ch_idx = self.oxygen.ChannelProperties.getTrionChannelIndex(ch_id)
+        xmlRange_id = self.oxygen.ChannelProperties.readRangeIds(ch_id)
+        rangeChannel = self.oxygen.ChannelProperties.getChannelRange(ch_id)
+        range_id = self.CreateRangeIdByXML(xmlRange_id, rangeChannel)
+        ret = self.oxygen._askRaw(f':TRION:XML? "BoardID{board_id:02d}/BaseEEPROMSelfCal","SelfCal/AI{ch_idx:d}/ADC/Range/{range_id:s}/Offset"')
+        if ret:
+            offset = ret.decode().replace('"','')
+            return float(offset)
+        else:
+            return None
+        
+    def SetChannelGainDW(self, ch_id, fGain):
+        board_id = self.oxygen.ChannelProperties.getTrionBoardId(ch_id)
+        ch_idx = self.oxygen.ChannelProperties.getTrionChannelIndex(ch_id)
+        xmlRange_id = self.oxygen.ChannelProperties.readRangeIds(ch_id)
+        rangeChannel = self.oxygen.ChannelProperties.getChannelRange(ch_id)
+        range_id = self.CreateRangeIdByXML(xmlRange_id, rangeChannel)
+        self.oxygen._sendRaw(f':TRION:XML "BoardID{board_id:02d}/BaseEEPROMSelfCal","SelfCal/AI{ch_idx:d}/ADC/Range/{range_id:s}/Gain","{fGain:f}"')
+
+    def SetChannelOffsetDW(self, ch_id, fOffset):
+        board_id = self.oxygen.ChannelProperties.getTrionBoardId(ch_id)
+        ch_idx = self.oxygen.ChannelProperties.getTrionChannelIndex(ch_id)
+        xmlRange_id = self.oxygen.ChannelProperties.readRangeIds(ch_id)
+        rangeChannel = self.oxygen.ChannelProperties.getChannelRange(ch_id)
+        range_id = self.CreateRangeIdByXML(xmlRange_id, rangeChannel)
+        self.oxygen._sendRaw(f':TRION:XML "BoardID{board_id:02d}/BaseEEPROMSelfCal","SelfCal/AI{ch_idx:d}/ADC/Range/{range_id:s}/Offset","{fOffset:f}"')    
+    
+
+if __name__ == '__main__':
+    nameChanel = 'AI 1/1-XXXXX'
+    oxygen_scpi = OxygenSCPI("xxx.xxx.xxx.xxx")
+    oxygen_scpi.connect()
+    ch_name_dict = oxygen_scpi.getChannelListDict()
+    print (ch_name_dict)
+    lst = oxygen_scpi.getChannelList()
+    print (lst)
+    print (type(ch_name_dict[nameChanel]))
+    print (oxygen_scpi.ChannelProperties.getChannelSamplerate(ch_name_dict[nameChanel]))
+    
+    print (oxygen_scpi.ChannelProperties.getChannelTypeEntree(ch_name_dict[nameChanel]))
+    #print (oxygen_scpi.getChannelPropValue(ch_name_dict[nameChanel], property_name))
+    # GetChannelPropValue
+    #print(type(oxygen_scpi.ChannelProperties.getChannelType(ch_name_dict[nameChanel])))  
+    print (oxygen_scpi.getChannelPropNames(ch_name_dict[nameChanel]))
+    
+    print (oxygen_scpi.ChannelProperties.getExcitationMode(ch_name_dict[nameChanel]))
+    
+    print (oxygen_scpi.ChannelProperties.getExcitation(ch_name_dict[nameChanel]))
+    
+    oxygen_scpi.ChannelProperties.setExcitation(ch_name_dict[nameChanel], "11.996V")
+    print (oxygen_scpi.ChannelProperties.getExcitation(ch_name_dict[nameChanel]))
+    
+    print(oxygen_scpi.ChannelProperties.getChannelRange(ch_name_dict[nameChanel]))  
+
+    print("Gain:",oxygen_scpi.ChannelProperties.GetChannelGain(ch_name_dict[nameChanel]))
+    
+    print("Offset:",oxygen_scpi.ChannelProperties.GetChannelOffset(ch_name_dict[nameChanel]))
+    
+    oxygen_scpi.ChannelProperties.SetChannelGainDW(ch_name_dict[nameChanel], 1.000448)
+    print("Gain:",oxygen_scpi.ChannelProperties.GetChannelGain(ch_name_dict[nameChanel]))
+    #oxygen_scpi.ChannelProperties.SetChannelOffsetDW(oxy_channels[nameChanel]['ch_id'], 0.000016)
+    #print("Offset:",oxygen_scpi.ChannelProperties.GetChannelOffset(oxy_channels[nameChanel]['ch_id']))
+   
+        
